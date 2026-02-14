@@ -1,0 +1,54 @@
+version: 1
+mode: personal
+
+merchant_map:
+  "NETFLIX": entertainment
+  "UBER": transport
+  "99": transport
+  "IFOOD": dining
+  "MERCADO": groceries
+  "FARMACIA": health
+  "DROGARIA": health
+
+regex_rules:
+  - pattern: "(?i)NETFLIX|SPOTIFY|PRIME VIDEO|HBO|DISNEY"
+    category: entertainment
+    confidence: 0.95
+  - pattern: "(?i)UBER|99|CABIFY"
+    category: transport
+    confidence: 0.9
+  - pattern: "(?i)IFOO?D|RAPPI"
+    category: dining
+    confidence: 0.9
+  - pattern: "(?i)MERCADO|SUPERMERC|ATACAD"
+    category: groceries
+    confidence: 0.85
+  - pattern: "(?i)FARMACIA|DROGARIA|DROGA\\s?RAIA"
+    category: health
+    confidence: 0.85
+
+keyword_rules:
+  groceries:
+    - mercado
+    - supermercado
+    - atacado
+  transport:
+    - uber
+    - "99"
+    - gasolina
+    - posto
+  dining:
+    - ifood
+    - restaurante
+    - lanchonete
+  entertainment:
+    - netflix
+    - spotify
+    - prime
+  health:
+    - farmacia
+    - drogaria
+
+defaults:
+  category: other
+  confidence: 0.4

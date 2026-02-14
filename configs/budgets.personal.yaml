@@ -1,0 +1,10 @@
+version: 1
+mode: personal
+
+# budgets mensais por categoria (BRL)
+monthly:
+  groceries: 1200
+  dining: 600
+  transport: 500
+  entertainment: 200
+  health: 300
