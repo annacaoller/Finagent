@@ -1,55 +1,94 @@
 FinAgent
 
-FinAgent is a structured financial analysis agent designed to process, categorize, and analyze personal or small business financial data in a deterministic and extensible way. The project serves as a foundational implementation of an agentic finance system, emphasizing reproducibility, configuration-driven behavior, strong typing, and explicit pipeline orchestration.
+FinAgent is a local-first personal and small business finance agent designed to transform raw transaction data into structured financial insight. It provides deterministic categorization, budget monitoring, analytics, and baseline forecasting through a clean command-line interface.
 
-The current release establishes a fully functional rule-based pipeline capable of ingesting financial statements in CSV format, normalizing transaction data, applying configurable categorization logic, computing financial metrics, and generating budget alerts. The architecture has been intentionally designed to support future extensions such as forecasting, recommendation systems, and optional LLM-assisted decision layers.
+The project is intentionally structured around transparency and reproducibility. Every execution produces traceable artifacts, and all logic is deterministic by default. FinAgent is designed as a foundation for more advanced agentic finance systems while remaining stable, testable, and production-oriented.
 
-Philosophy and Design Goals
+Version 0.3.0
 
-FinAgent is built around clarity and explicitness. Each execution is treated as a reproducible run that generates structured artifacts inside a dedicated run directory. All transformations are deterministic and driven by configuration files rather than embedded heuristics.
+Version 0.3.0 introduces baseline expense forecasting. In addition to ingestion, categorization, metrics computation, and budget alerts, FinAgent can now estimate next-month expenses per category using a conservative historical mean approach. The forecasting logic is transparent, rule-based, and free of external dependencies.
 
-The system separates concerns into distinct layers. Ingestion and normalization are isolated from categorization logic. Financial computation is independent from rule evaluation. The command-line interface orchestrates these layers without embedding business logic. This structure enables controlled evolution of the system without breaking core guarantees.
+Core Capabilities
 
-The project prioritizes strong validation through Pydantic models and typed domain entities. Transaction integrity, categorization metadata, and metrics outputs are validated at every stage of the pipeline. This ensures predictable behavior and simplifies debugging and future refactoring.
+FinAgent ingests CSV transaction statements, normalizes them into a structured internal format, applies rule-based categorization, computes financial metrics, evaluates budget adherence, and generates a deterministic forecast for the next month’s expenses.
+
+The categorization engine prioritizes merchant-based rules, supports keyword matching, and allows regular expression rules defined through YAML configuration. The system is deterministic and confidence-scored.
+
+The analytics pipeline computes totals, net balance, expenses by category, top categories, and top merchants. Budget alerts are generated when spending exceeds configured monthly thresholds.
+
+The forecasting module computes monthly historical totals by category and estimates next-month expenses using the mean of the most recent months available, up to a maximum of three. This baseline model is intentionally simple and auditable.
 
 Architecture
 
-The pipeline follows a sequential but modular execution model.
+FinAgent follows a modular pipeline structure composed of ingestion, normalization, categorization, analysis, and forecasting stages. Each stage produces artifacts stored in a run directory, ensuring traceability and reproducibility.
 
-First, financial data is ingested from a CSV source and normalized into a canonical transaction schema. The normalization stage guarantees consistent types, currency handling, transaction direction, and identifier generation.
+The project structure follows a clean separation of concerns:
 
-Second, the categorization engine applies a rule hierarchy composed of merchant mapping, regular expression rules, keyword-based classification, and fallback defaults. All rules are configuration-driven and loaded from YAML files. The categorization stage produces enriched transactions with category, confidence score, method metadata, and associated tags.
+core contains domain models and rule engines.
 
-Third, the analysis stage computes aggregated metrics including total income, total expenses, net result, category breakdown, and top merchants. Budget validation is performed against configurable monthly thresholds, generating structured alert objects when limits are exceeded.
+pipelines contains normalization, categorization, analysis, and forecasting logic.
 
-Each run produces explicit artifacts that document intermediate and final states of the pipeline. This includes normalized transactions, enriched transactions, computed metrics, and alerts.
+providers handles input sources.
+
+cli exposes the application interface.
+
+configs stores rule and budget configuration.
+
+tests ensures behavioral correctness.
+
+All domain objects are validated using Pydantic models. Business logic remains independent from the CLI layer.
+
+Installation
+
+FinAgent is designed to run locally inside a Python virtual environment.
+
+Create and activate a virtual environment, then install in editable mode:
+
+pip install -e .
+
+Usage
+
+A typical workflow consists of running ingestion and categorization, analyzing results, and optionally generating a forecast.
+
+Run ingestion and categorization:
+
+finagent run csv --csv path/to/statement.csv --mode personal
+
+
+Analyze metrics and budgets:
+
+finagent analyze --run-id <RUN_ID> --mode personal
+
+
+Generate a forecast for the next month:
+
+finagent forecast --run-id <RUN_ID> --mode personal
+
+
+Each command produces structured artifacts inside the corresponding run directory.
+
+Forecasting Model
+
+The forecasting engine aggregates historical monthly expenses by category and computes the mean of the most recent months available, up to three months. The result is a deterministic projection of next-month expenses per category.
+
+The model makes no probabilistic assumptions and does not depend on machine learning. Its purpose is to provide a transparent and conservative baseline forecast suitable for future extension.
 
 Configuration
 
-Categorization rules and budgets are fully externalized.
+Rules and budgets are configured through YAML files located in the configs directory. Rule definitions support merchant maps, keyword rules, and regular expressions. Budget files define monthly limits per category.
 
-Rules are defined in YAML configuration files that support merchant maps, regex patterns, keyword sets, and default fallback behavior. This allows behavior changes without modifying application code.
+All configuration is versioned and human-readable.
 
-Budget definitions are defined separately and are loaded dynamically depending on the execution mode. When expenses exceed configured thresholds, structured budget alerts are generated as part of the analysis stage.
+Testing
 
-This configuration-first approach makes the system predictable, testable, and adaptable to new financial domains.
+FinAgent includes automated tests covering categorization logic, metrics computation, alerts, CLI behavior, and forecasting. The test suite ensures deterministic behavior across versions.
 
-Command Line Interface
+Run tests with:
 
-FinAgent exposes a structured CLI interface implemented with Typer. The command hierarchy separates ingestion, analysis, and reporting concerns.
+pytest -q
 
-The run csv command performs ingestion, normalization, and categorization in a single execution and generates a dedicated run directory. The analyze command processes enriched transactions to compute metrics and alerts. The report command renders a formatted terminal summary of financial results and detected alerts.
+Versioning
 
-Each command is designed to operate on explicit inputs and produce traceable artifacts. No implicit state is used across runs.
+FinAgent follows semantic versioning. Major features and behavioral changes are reflected in version tags.
 
-Testing and Validation
-
-The project includes a dedicated test suite that validates rule evaluation, categorization behavior, metrics computation, budget alert generation, and CLI execution flows. Tests are designed to verify behavior rather than internal implementation details, enabling safe refactoring.
-
-All pipeline stages are validated under controlled scenarios to ensure deterministic output. The project is considered stable only when the full test suite passes.
-
-Current Version
-
-Version 0.1.0 establishes the baseline architecture of FinAgent. This release includes rule-based categorization, financial metrics computation, budget alerting, CLI orchestration, and a validated test suite.
-
-Future versions will expand the system toward predictive modeling, recommendation engines, optional AI-assisted categorization, and containerized deployment strategies.
+Current release: v0.3.0
