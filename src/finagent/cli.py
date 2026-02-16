@@ -1,216 +1,198 @@
 from __future__ import annotations
 
+import json
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-import json
-import hashlib
+from typing import Optional
 
+import pandas as pd
 import typer
 from rich.console import Console
+from rich.table import Table
 
-from finagent.core.models import Mode, RunInputs, RunSummary, RunState
-from finagent.config import load_app_config
-from finagent.logging import get_logger, log_event
-
-from finagent.providers.csv_provider import CsvProvider
-from finagent.pipelines.ingest import guess_column_map, normalize_transactions, transactions_to_df
-from finagent.pipelines.categorize import load_rules_engine, categorize_transactions
+from finagent.core.config import AppConfig, Mode
+from finagent.core.models import Direction, Transaction
 from finagent.pipelines.analyze import analyze_enriched_csv
-from finagent.pipelines.report import print_report
+from finagent.pipelines.categorize import categorize_transactions, load_rules_engine
+from finagent.pipelines.normalize import CsvColumnMap, normalize_csv_statement
+from finagent.utils.fs import ensure_dir, write_json
 
+app = typer.Typer(no_args_is_help=True, add_completion=True)
+run_app = typer.Typer(no_args_is_help=True, add_completion=False)
 console = Console()
-logger = get_logger()
-
-app = typer.Typer(help="FinAgent - personal/business finance agent (MVP v0.1)")
-run_app = typer.Typer(help="Run the pipeline (ingest + normalize + categorize).")
-app.add_typer(run_app, name="run")
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def _cat_method_str(t: Transaction) -> str:
+    """
+    Evita Pylance reclamar de `.value` quando categorization_method pode ser None.
+    """
+    m = t.categorization_method
+    if m is None:
+        return ""
+    v = getattr(m, "value", None)
+    return str(v) if v is not None else str(m)
 
 
-def ensure_runs_index(runs_dir: Path) -> Path:
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    index_path = runs_dir / "index.json"
-    if not index_path.exists():
-        index_path.write_text(json.dumps({"runs": []}, indent=2), encoding="utf-8")
-    return index_path
-
-
-def append_run_index(index_path: Path, run_id: str, created_at: str, mode: str, provider: str) -> None:
-    data = json.loads(index_path.read_text(encoding="utf-8"))
-    data["runs"].append({"run_id": run_id, "created_at": created_at, "mode": mode, "provider": provider})
-    index_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+def _transactions_to_enriched_df(txs: list[Transaction]) -> pd.DataFrame:
+    rows: list[dict[str, object]] = []
+    for t in txs:
+        rows.append(
+            {
+                "id": str(t.id),
+                "posted_date": t.posted_date.isoformat(),
+                "description": t.description,
+                "amount": float(t.amount),
+                "direction": t.direction.value if isinstance(t.direction, Direction) else str(t.direction),
+                "currency": t.currency,
+                "account": t.account or "",
+                "merchant": t.merchant or "",
+                "category": t.category or "",
+                "confidence": float(t.confidence) if t.confidence is not None else "",
+                "categorization_method": _cat_method_str(t),
+                "tags": json.dumps(t.tags or [], ensure_ascii=False),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 @run_app.command("csv")
 def run_csv(
-    csv: Path = typer.Option(..., exists=True, readable=True, help="Path to CSV statement."),
-    mode: Mode = typer.Option(Mode.personal, help="personal or business"),
-    out_dir: Path = typer.Option(None, help="Optional custom output dir. If provided, artifacts are written there."),
+    csv: Path = typer.Option(..., "--csv", exists=True, dir_okay=False, readable=True),
+    mode: Mode = typer.Option(Mode.personal, "--mode"),
+    out_dir: Optional[Path] = typer.Option(None, "--out-dir"),
+    configs_dir: Path = typer.Option(Path("configs"), "--configs-dir"),
 ):
-    cfg = load_app_config(mode)
-    runs_dir = cfg.runs_dir
-    configs_dir = cfg.configs_dir
+    cfg = AppConfig(mode=mode)
 
-    run_id = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
-    created_at = datetime.utcnow()
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    run_dir = out_dir if out_dir is not None else (cfg.runs_dir / run_id)
+    ensure_dir(run_dir)
 
-    # if out_dir provided, we write artifacts exactly to that folder
-    run_dir = out_dir if out_dir else (runs_dir / run_id)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    df_raw = pd.read_csv(csv)
 
-    # index only when using default runs/<id>
-    if out_dir is None:
-        index_path = ensure_runs_index(runs_dir)
-        append_run_index(index_path, run_id, created_at.isoformat(), mode.value, "csv")
-
-    file_hash = sha256_file(csv)
-    inputs = RunInputs(
-        mode=mode,
-        provider="csv",
-        source_files=[str(csv)],
-        source_hashes={str(csv): file_hash},
+    cmap = CsvColumnMap(
+        date="posted_date",
+        description="description",
+        amount="amount",
+        direction="direction",
+        account=None,
+        currency="currency",
     )
 
-    provider = CsvProvider()
-    df_raw = provider.load(csv)
+    df_norm, txs, meta = normalize_csv_statement(df_raw=df_raw, column_map=cmap)
 
-    cmap = guess_column_map(df_raw)
-    txs = normalize_transactions(df_raw, cmap)
+    (run_dir / "input.csv").write_text(df_raw.to_csv(index=False), encoding="utf-8")
+    (run_dir / "transactions.normalized.csv").write_text(df_norm.to_csv(index=False), encoding="utf-8")
 
-    if len(txs) > 0:
-        dates = [t.posted_date for t in txs]
-        summary = RunSummary(tx_count=len(txs), date_min=min(dates), date_max=max(dates))
-    else:
-        summary = RunSummary(tx_count=0)
-
-    state = RunState(
-        run_id=run_id,
-        created_at=created_at,
-        inputs=inputs,
-        summary=summary,
-        artifacts={},
-    )
-
-    # copy input
-    raw_copy_path = run_dir / "input.csv"
-    raw_copy_path.write_bytes(csv.read_bytes())
-
-    # normalized
-    df_norm = transactions_to_df(txs)
-    norm_path = run_dir / "transactions.normalized.csv"
-    df_norm.to_csv(norm_path, index=False, encoding="utf-8")
-    state.artifacts["normalized_csv"] = str(norm_path)
-
-    # categorize
     engine = load_rules_engine(configs_dir=configs_dir, mode=mode.value)
     enriched_txs, cat_stats = categorize_transactions(txs, engine)
-    df_enriched = transactions_to_df(enriched_txs)
 
-    enriched_path = run_dir / "transactions.enriched.csv"
-    df_enriched.to_csv(enriched_path, index=False, encoding="utf-8")
-    state.artifacts["enriched_csv"] = str(enriched_path)
-    state.categorization = cat_stats
+    df_enriched = _transactions_to_enriched_df(enriched_txs)
+    (run_dir / "transactions.enriched.csv").write_text(df_enriched.to_csv(index=False), encoding="utf-8")
 
-    # run.json
-    run_json_path = run_dir / "run.json"
-    run_json_path.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+    run_json = {
+        "run_id": run_id,
+        "mode": mode.value,
+        "input": str(csv),
+        "artifacts": {
+            "input_csv": str(run_dir / "input.csv"),
+            "normalized_csv": str(run_dir / "transactions.normalized.csv"),
+            "enriched_csv": str(run_dir / "transactions.enriched.csv"),
+        },
+        "summary": meta,
+        "categorization": asdict(cat_stats),
+    }
+    write_json(run_dir / "run.json", run_json)
 
-    log_event(
-        logger,
-        "run_created",
-        run_id=run_id,
-        mode=mode.value,
-        input=str(csv),
-        tx_count=summary.tx_count,
-        date_min=str(summary.date_min) if summary.date_min else None,
-        date_max=str(summary.date_max) if summary.date_max else None,
-        rule_count=cat_stats.rule_count,
-        avg_confidence=cat_stats.avg_confidence,
+    console.print(
+        json.dumps(
+            {
+                "event": "run_created",
+                "run_id": run_id,
+                "mode": mode.value,
+                "input": str(csv),
+                **(meta or {}),
+                "rule_count": cat_stats.rule_count,
+                "avg_confidence": cat_stats.avg_confidence,
+            },
+            ensure_ascii=False,
+        )
     )
-
-    console.print(f"[bold green]Run created:[/bold green] {run_id}")
-    console.print(f"Output folder: {run_dir}")
-    console.print("Artifacts:")
-    console.print(" - run.json")
-    console.print(" - input.csv")
-    console.print(" - transactions.normalized.csv")
-    console.print(" - transactions.enriched.csv")
 
 
 @app.command("analyze")
 def analyze(
-    run_id: str = typer.Option(..., help="Run id under runs/<run_id>/"),
-    mode: Mode = typer.Option(Mode.personal, help="personal or business"),
+    run_id: str = typer.Option(..., "--run-id"),
+    mode: Mode = typer.Option(Mode.personal, "--mode"),
+    configs_dir: Path = typer.Option(Path("configs"), "--configs-dir"),
+    runs_dir: Path = typer.Option(Path("runs"), "--runs-dir"),
 ):
-    """
-    Analyze an existing run (requires transactions.enriched.csv).
-    Outputs: metrics.json, alerts.json (and updates run.json).
-    """
-    cfg = load_app_config(mode)
-    runs_dir = cfg.runs_dir
-    configs_dir = cfg.configs_dir
-
     run_dir = runs_dir / run_id
-    if not run_dir.exists():
-        raise typer.BadParameter(f"Run folder not found: {run_dir}")
-
     enriched_path = run_dir / "transactions.enriched.csv"
     if not enriched_path.exists():
         raise typer.BadParameter(f"Missing artifact: {enriched_path}")
 
-    metrics, alerts = analyze_enriched_csv(enriched_path, configs_dir=configs_dir, mode=mode.value)
+    metrics_result, alerts_result = analyze_enriched_csv(enriched_path, configs_dir=configs_dir, mode=mode.value)
+    write_json(run_dir / "metrics.json", metrics_result.model_dump())
+    write_json(run_dir / "alerts.json", alerts_result.model_dump())
 
-    metrics_path = run_dir / "metrics.json"
-    alerts_path = run_dir / "alerts.json"
-
-    metrics_path.write_text(json.dumps(metrics.metrics, indent=2, ensure_ascii=False), encoding="utf-8")
-    alerts_path.write_text(
-        json.dumps([a.model_dump() for a in alerts.alerts], indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
-    run_json_path = run_dir / "run.json"
-    if run_json_path.exists():
-        data = json.loads(run_json_path.read_text(encoding="utf-8"))
-        data.setdefault("artifacts", {})
-        data["artifacts"]["metrics_json"] = str(metrics_path)
-        data["artifacts"]["alerts_json"] = str(alerts_path)
-        data["alerts"] = [a.model_dump() for a in alerts.alerts]
-        data["metrics"] = metrics.metrics
-        run_json_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    log_event(logger, "analyze_done", run_id=run_id, alerts=len(alerts.alerts))
-    console.print(f"[bold green]Analyze done:[/bold green] {run_id}")
-    console.print("Artifacts:")
-    console.print(" - metrics.json")
-    console.print(" - alerts.json")
+    console.print(json.dumps({"event": "analyze_done", "run_id": run_id, "alerts": len(alerts_result.alerts)}))
 
 
 @app.command("report")
 def report(
-    run_id: str = typer.Option(..., help="Run id under runs/<run_id>/"),
-    mode: Mode = typer.Option(Mode.personal, help="personal or business"),
+    run_id: str = typer.Option(..., "--run-id"),
+    runs_dir: Path = typer.Option(Path("runs"), "--runs-dir"),
 ):
-    """
-    Print a human-readable report for a run (requires metrics.json + alerts.json).
-    """
-    cfg = load_app_config(mode)
-    run_dir = cfg.runs_dir / run_id
-    if not run_dir.exists():
-        raise typer.BadParameter(f"Run folder not found: {run_dir}")
+    run_dir = runs_dir / run_id
+    metrics_path = run_dir / "metrics.json"
+    alerts_path = run_dir / "alerts.json"
+    if not metrics_path.exists():
+        raise typer.BadParameter(f"Missing artifact: {metrics_path}")
+    if not alerts_path.exists():
+        raise typer.BadParameter(f"Missing artifact: {alerts_path}")
 
-    print_report(run_dir)
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    alerts = json.loads(alerts_path.read_text(encoding="utf-8"))
+
+    console.print("")
+    console.print("FinAgent Report")
+    console.print(f"Run folder: {run_dir}")
+
+    totals = metrics.get("metrics", {}).get("totals", {})
+    income = float(totals.get("income", 0.0))
+    expenses = float(totals.get("expenses", 0.0))
+    net = float(totals.get("net", 0.0))
+
+    t1 = Table(title="Totals")
+    t1.add_column("Income")
+    t1.add_column("Expenses")
+    t1.add_column("Net")
+    t1.add_row(f"{income:.2f}", f"{expenses:.2f}", f"{net:.2f}")
+    console.print(t1)
+
+    top_cats = metrics.get("metrics", {}).get("expenses_by_category", {})
+    t2 = Table(title="Top Categories (Expenses)")
+    t2.add_column("Category")
+    t2.add_column("Amount")
+    for cat, amt in sorted(top_cats.items(), key=lambda kv: kv[1], reverse=True)[:10]:
+        t2.add_row(str(cat), f"{float(amt):.2f}")
+    console.print(t2)
+
+    alert_list = alerts.get("alerts", [])
+    t3 = Table(title=f"Alerts ({len(alert_list)})")
+    t3.add_column("Severity")
+    t3.add_column("Type")
+    t3.add_column("Message")
+    for a in alert_list[:20]:
+        t3.add_row(str(a.get("severity", "")), str(a.get("type", "")), str(a.get("message", "")))
+    console.print(t3)
+    console.print("")
 
 
 def main() -> None:
-    # IMPORTANT: this must call the Typer app, so `python -m finagent.cli ...` works
+    app.add_typer(run_app, name="run", help="Run the pipeline (ingest + normalize + categorize).")
     app()
 
 

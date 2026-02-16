@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Optional
 import re
+from dataclasses import dataclass
+from typing import Any
+
+from finagent.core.models import CategorizationMethod
 
 
 @dataclass(frozen=True)
@@ -10,126 +12,149 @@ class RuleMatch:
     category: str
     confidence: float
     tags: list[str]
-    method: str  # "merchant_map" | "regex" | "keyword" | "default"
+    method: CategorizationMethod
 
 
 class RulesEngine:
     """
-    Deterministic rules-based categorizer.
-
-    Precedence:
-    1) merchant_map (exact / prefix match on normalized description/merchant)
-    2) regex_rules (first match by order)
-    3) keyword_rules (keyword in description)
-    4) default
+    Priority order:
+      1) Merchant map (exact merchant if provided)
+      2) Merchant map (inferred by substring match on description when merchant is None)
+      3) Regex rules
+      4) Keyword rules
+      5) Defaults
     """
 
     def __init__(
         self,
-        merchant_map: dict,
-        keyword_rules: dict,
-        regex_rules: dict | None = None,
+        merchant_map: dict[str, Any],
+        keyword_rules: dict[str, Any],
+        regex_rules: list[dict[str, Any]] | None = None,
         default_category: str = "other",
-        default_confidence: float = 0.4,
-    ):
-        if regex_rules is None:
-            regex_rules = {}
-
-        self.merchant_map: dict = merchant_map or {}
-        self.default_category = default_category
+        default_confidence: float = 0.40,
+    ) -> None:
+        self.default_category = str(default_category)
         self.default_confidence = float(default_confidence)
 
-        self.keyword_rules = {
-            str(cat): [str(kw).lower() for kw in (kws or [])]
-            for cat, kws in (keyword_rules or {}).items()
-        }
-
-        compiled: list[tuple[str, re.Pattern]] = []
-        for cat, patterns in (regex_rules or {}).items():
-            if not patterns:
+        # Normalize merchant_map to:
+        #   { "NETFLIX": {"category": "...", "confidence": 0.95, "tags": [...] }, ... }
+        norm_mmap: dict[str, dict[str, Any]] = {}
+        for k, v in (merchant_map or {}).items():
+            key = str(k).strip()
+            if not key:
                 continue
-            for p in patterns:
-                compiled.append((str(cat), re.compile(str(p), flags=re.IGNORECASE)))
-        self.regex_compiled = compiled
+            if isinstance(v, dict):
+                cat = str(v.get("category", self.default_category))
+                conf = float(v.get("confidence", 0.95))
+                tags = v.get("tags", [f"merchant_map:{key}"])
+                if not isinstance(tags, list):
+                    tags = [str(tags)]
+                norm_mmap[key.upper()] = {
+                    "category": cat,
+                    "confidence": conf,
+                    "tags": [str(t) for t in tags],
+                }
+            else:
+                # allow YAML like: merchant_map: { NETFLIX: entertainment }
+                norm_mmap[key.upper()] = {
+                    "category": str(v),
+                    "confidence": 0.95,
+                    "tags": [f"merchant_map:{key.upper()}"],
+                }
+        self.merchant_map = norm_mmap
 
-    @staticmethod
-    def _norm(s: Optional[str]) -> str:
-        return (s or "").strip().upper()
+        # Normalize keyword rules to {cat: [kw1, kw2, ...]}
+        norm_kw: dict[str, list[str]] = {}
+        for cat, kws in (keyword_rules or {}).items():
+            if kws is None:
+                continue
+            cat_s = str(cat)
+            if isinstance(kws, (list, tuple)):
+                norm_kw[cat_s] = [str(x).lower() for x in kws if str(x).strip()]
+            else:
+                norm_kw[cat_s] = [str(kws).lower()]
+        self.keyword_rules = norm_kw
 
-    def _merchant_map_lookup(self, key_norm: str) -> Optional[dict]:
-        """
-        Strategy:
-        - exact match
-        - prefix match: if key_norm startswith some merchant_map key (e.g. 'UBER TRIP' startswith 'UBER')
-          Choose the LONGEST matching key to avoid collisions.
-        """
-        if not key_norm:
+        # Compile regex rules.
+        # Accept either:
+        # - list of dicts: [{"pattern": "...", "category": "...", "confidence": 0.9, "tags": [...]}, ...]
+        # - or None
+        compiled: list[tuple[re.Pattern[str], str, float, list[str]]] = []
+        for rr in (regex_rules or []):
+            if not isinstance(rr, dict):
+                continue
+            pattern = rr.get("pattern")
+            category = rr.get("category")
+            if not pattern or not category:
+                continue
+            conf = float(rr.get("confidence", 0.90))
+            tags = rr.get("tags", [f"regex:{category}"])
+            if not isinstance(tags, list):
+                tags = [str(tags)]
+            compiled.append((re.compile(str(pattern)), str(category), conf, [str(t) for t in tags]))
+        self.regex_rules = compiled
+
+        # Precompute merchant keys for substring match (longest first)
+        self._merchant_keys_desc = sorted(self.merchant_map.keys(), key=len, reverse=True)
+
+    def _match_merchant_map(self, key_upper: str) -> RuleMatch | None:
+        data = self.merchant_map.get(key_upper)
+        if not data:
             return None
+        return RuleMatch(
+            category=str(data["category"]),
+            confidence=float(data["confidence"]),
+            tags=list(data["tags"]),
+            method=CategorizationMethod.rule,
+        )
 
-        # exact
-        if key_norm in self.merchant_map:
-            return self.merchant_map[key_norm]
-
-        # prefix (longest key wins)
-        best_key = None
-        for k in self.merchant_map.keys():
-            k_norm = self._norm(k)
-            if k_norm and key_norm.startswith(k_norm):
-                if best_key is None or len(k_norm) > len(best_key):
-                    best_key = k_norm
-
-        if best_key is None:
+    def _infer_merchant_from_description(self, description: str) -> str | None:
+        desc = (description or "").upper()
+        if not desc:
             return None
-
-        # merchant_map keys might not be normalized; find the original key that matches best_key
-        for orig_k, val in self.merchant_map.items():
-            if self._norm(orig_k) == best_key:
-                return val
-
+        for key in self._merchant_keys_desc:
+            if key and key in desc:
+                return key
         return None
 
-    def classify(self, description: str, merchant: Optional[str] = None) -> RuleMatch:
-        desc_raw = description or ""
-        desc_lower = desc_raw.lower()
+    def classify(self, description: str, merchant: str | None) -> RuleMatch:
+        desc = (description or "").strip()
+        merchant_val = (merchant or "").strip()
 
-        merch_norm = self._norm(merchant)
-        desc_norm = self._norm(description)
+        # 1) Merchant map (exact merchant if provided)
+        if merchant_val:
+            mm = self._match_merchant_map(merchant_val.upper())
+            if mm:
+                return mm
 
-        # 1) merchant_map by merchant then description (exact/prefix)
-        hit = self._merchant_map_lookup(merch_norm) or self._merchant_map_lookup(desc_norm)
-        if hit is not None:
-            return RuleMatch(
-                category=str(hit.get("category", self.default_category)),
-                confidence=float(hit.get("confidence", 0.95)),
-                tags=[str(x) for x in (hit.get("tags") or [])],
-                method="merchant_map",
-            )
+        # 2) Merchant map inferred from description when merchant is None/empty
+        inferred = self._infer_merchant_from_description(desc)
+        if inferred:
+            mm = self._match_merchant_map(inferred)
+            if mm:
+                return mm
 
-        # 2) regex
-        for cat, pat in self.regex_compiled:
-            if pat.search(desc_raw):
-                return RuleMatch(
-                    category=cat,
-                    confidence=0.9,
-                    tags=[f"regex:{pat.pattern}"],
-                    method="regex",
-                )
+        # 3) Regex rules
+        for rx, cat, conf, tags in self.regex_rules:
+            if rx.search(desc):
+                return RuleMatch(category=cat, confidence=conf, tags=tags, method=CategorizationMethod.rule)
 
-        # 3) keywords
+        # 4) Keyword rules
+        desc_l = desc.lower()
         for cat, kws in self.keyword_rules.items():
             for kw in kws:
-                if kw and kw in desc_lower:
+                if kw and kw in desc_l:
                     return RuleMatch(
-                        category=cat,
+                        category=str(cat),
                         confidence=0.85,
                         tags=[f"keyword:{kw}"],
-                        method="keyword",
+                        method=CategorizationMethod.rule,
                     )
 
-        # 4) default
+        # 5) Default
         return RuleMatch(
             category=self.default_category,
             confidence=self.default_confidence,
             tags=["default"],
-            method="default",
+            method=CategorizationMethod.rule,
         )
