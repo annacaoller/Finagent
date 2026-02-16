@@ -18,6 +18,9 @@ from finagent.pipelines.categorize import categorize_transactions, load_rules_en
 from finagent.pipelines.normalize import CsvColumnMap, normalize_csv_statement
 from finagent.utils.fs import ensure_dir, write_json
 
+from finagent.pipelines.forecast import forecast_from_enriched
+
+
 app = typer.Typer(no_args_is_help=True, add_completion=True)
 run_app = typer.Typer(no_args_is_help=True, add_completion=False)
 console = Console()
@@ -189,6 +192,63 @@ def report(
         t3.add_row(str(a.get("severity", "")), str(a.get("type", "")), str(a.get("message", "")))
     console.print(t3)
     console.print("")
+
+@app.command("forecast")
+def forecast(
+    run_id: str = typer.Option(..., "--run-id", help="Run id folder name under runs/."),
+    mode: Mode = typer.Option(Mode.personal, "--mode", help="personal or business"),
+    configs_dir: Path = typer.Option(Path("configs"), "--configs-dir", help="Configs directory (default: configs/)"),
+    runs_dir: Path = typer.Option(Path("runs"), "--runs-dir", help="Runs directory (default: runs/)"),
+) -> None:
+    """
+    Generate a baseline next-month forecast from an existing run (transactions.enriched.csv).
+
+    Writes:
+      - forecast.json
+      - forecast.pretty.json
+    """
+    run_dir = runs_dir / run_id
+    enriched_path = run_dir / "transactions.enriched.csv"
+    if not enriched_path.exists():
+        raise typer.BadParameter(f"Missing artifact: {enriched_path}")
+
+    result = forecast_from_enriched(
+        enriched_csv=str(enriched_path),
+        mode=mode.value,
+        configs_dir=str(configs_dir),
+    )
+
+    forecast_path = run_dir / "forecast.json"
+    forecast_pretty_path = run_dir / "forecast.pretty.json"
+
+    # result.forecast é dict[str, Any]
+    forecast_path.write_text(json.dumps(result.forecast, ensure_ascii=False), encoding="utf-8")
+    forecast_pretty_path.write_text(json.dumps(result.forecast, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Console output (minimal, professional)
+    next_rows = result.forecast.get("forecast_next_month", [])
+    assumptions = result.forecast.get("assumptions", {})
+
+    typer.echo(json.dumps(
+        {"event": "forecast_done", "run_id": run_id, "rows": len(next_rows), "method": assumptions.get("method")},
+        ensure_ascii=False,
+    ))
+
+    if next_rows:
+        table = Table(title="Forecast (Next Month) - Expenses by Category")
+        table.add_column("Month", justify="left")
+        table.add_column("Category", justify="left")
+        table.add_column("Forecast Amount", justify="right")
+
+        for r in next_rows:
+            table.add_row(str(r.get("month", "")), str(r.get("category", "")), f"{float(r.get('forecast_amount', 0.0)):.2f}")
+
+        console = Console()
+        console.print(table)
+
+    typer.echo("Artifacts:")
+    typer.echo(" - forecast.json")
+    typer.echo(" - forecast.pretty.json")
 
 
 def main() -> None:
